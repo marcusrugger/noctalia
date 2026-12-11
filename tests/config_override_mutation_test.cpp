@@ -196,7 +196,8 @@ int main() {
   const std::filesystem::path inheritRoot = root / "bar-inherit-case";
   writeFile(
       inheritRoot / "config" / "noctalia" / "config.toml",
-      "[bar.default]\nshow_tooltip = false\n\n[widget.clock]\ntype = \"clock\"\n\n[widget.tray]\ndrawer = "
+      "[bar.default]\nshow_tooltip = false\nauto_hide_reveal_delay_ms = 300\n\n"
+      "[bar.default.monitor.DP-1]\nmatch = \"DP-1\"\n\n[widget.clock]\ntype = \"clock\"\n\n[widget.tray]\ndrawer = "
       "true\ndetached_panel = true\n"
   );
   ::setenv("NOCTALIA_CONFIG_HOME", (inheritRoot / "config").c_str(), 1);
@@ -210,6 +211,13 @@ int main() {
     TEST_CHECK(config.clearOverride(tooltipPath));
     // clearing restored inheritance from the bar
     TEST_CHECK(!config.hasOverride(tooltipPath));
+
+    const std::vector<std::string> revealDelayPath{"bar", "default", "monitor", "DP-1", "auto_hide_reveal_delay_ms"};
+    TEST_CHECK(config.setOverride(revealDelayPath, std::int64_t{0}));
+    config.forceReload();
+    TEST_CHECK(config.hasOverride(revealDelayPath));
+    TEST_CHECK(config.setOverride(revealDelayPath, std::int64_t{300}));
+    TEST_CHECK(!config.hasOverride(revealDelayPath));
 
     const std::vector<std::string> trayOpacityPath{"widget", "tray", "drawer_background_opacity"};
     TEST_CHECK(!tray::resolvedTrayOptions(config).drawerBackgroundOpacity.has_value());

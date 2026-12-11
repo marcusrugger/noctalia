@@ -83,25 +83,33 @@ namespace {
     return cfg.marginEdge;
   }
 
-  std::vector<InputRect> barAutoHideSurfaceInputRegion(const BarConfig& cfg, int surfW, int surfH, bool fullSurface) {
-    if (surfW <= 0 || surfH <= 0) {
-      return {};
-    }
-    if (fullSurface) {
-      return {InputRect{0, 0, surfW, surfH}};
-    }
-
+  InputRect barAutoHideEdgeRegion(const BarConfig& cfg, int surfW, int surfH) {
     const int strip = std::min(kAutoHideTriggerPx, cfg.position == "left" || cfg.position == "right" ? surfW : surfH);
     if (cfg.position == "bottom") {
-      return {InputRect{0, surfH - strip, surfW, strip}};
+      return {0, surfH - strip, surfW, strip};
     }
     if (cfg.position == "left") {
-      return {InputRect{0, 0, strip, surfH}};
+      return {0, 0, strip, surfH};
     }
     if (cfg.position == "right") {
-      return {InputRect{surfW - strip, 0, strip, surfH}};
+      return {surfW - strip, 0, strip, surfH};
     }
-    return {InputRect{0, 0, surfW, strip}};
+    return {0, 0, surfW, strip};
+  }
+
+  bool pointerOnBarAutoHideEdge(const BarInstance& instance) {
+    if (instance.surface == nullptr) {
+      return false;
+    }
+    const auto edge = barAutoHideEdgeRegion(
+        instance.barConfig, static_cast<int>(instance.surface->width()), static_cast<int>(instance.surface->height())
+    );
+    const float x = instance.lastPointerSx;
+    const float y = instance.lastPointerSy;
+    return x >= static_cast<float>(edge.x)
+        && x < static_cast<float>(edge.x + edge.width)
+        && y >= static_cast<float>(edge.y)
+        && y < static_cast<float>(edge.y + edge.height);
   }
 
   bool pointInsideNode(const Node* node, float sceneX, float sceneY) {
@@ -1664,6 +1672,7 @@ void Bar::reload() {
     auto& inst = *instUp;
     auto it = newBarsByName.find(inst.barConfig.name);
     auto destroy = [&] {
+      inst.autoHideRevealTimer.stop();
       if (inst.surface != nullptr) {
         m_surfaceMap.erase(inst.surface->wlSurface());
       }
@@ -1711,6 +1720,9 @@ void Bar::reload() {
 }
 
 void Bar::closeAllInstances() {
+  for (const auto& inst : m_instances) {
+    inst->autoHideRevealTimer.stop();
+  }
   m_surfaceMap.clear();
   m_hoveredInstance = nullptr;
   m_instances.clear();
@@ -1942,6 +1954,7 @@ void Bar::reevaluateAutoHideAfterPopup() {
       );
       m_hoveredInstance = instance.get();
     } else {
+      instance->autoHideRevealTimer.stop();
       instance->inputDispatcher.pointerLeave();
       if (m_hoveredInstance == instance.get()) {
         m_hoveredInstance = nullptr;
@@ -1972,6 +1985,7 @@ bool Bar::isVisible() const noexcept {
 }
 
 void Bar::clearInstancePointerState(BarInstance& instance) {
+  instance.autoHideRevealTimer.stop();
   instance.pointerInside = false;
   instance.inputDispatcher.pointerLeave();
   if (m_hoveredInstance == &instance) {
@@ -1996,6 +2010,7 @@ void Bar::setInstanceIpcVisible(BarInstance& instance, bool visible) {
   }
   ++instance.autoLayerTransitionGeneration;
   instance.animations.cancelForOwner(instance.slideRoot);
+  instance.autoHideSlide = BarInstance::AutoHideSlide::Idle;
   instance.slideRoot->setOpacity(1.0F);
   if (!visible) {
     clearInstancePointerState(instance);
@@ -2316,6 +2331,9 @@ void Bar::beginAttachedPopup(wl_surface* surface) {
     return;
   }
   ++instance->attachedPopupCount;
+  if (instance->autoHideRevealTimer.active()) {
+    revealAutoHideBar(*instance);
+  }
 }
 
 void Bar::endAttachedPopup(wl_surface* surface) {
@@ -2463,6 +2481,7 @@ void Bar::syncInstances() {
       kLog.info("removing instance for output {}", inst->outputName);
     }
     if (!found || recreate) {
+      inst->autoHideRevealTimer.stop();
       if (inst->surface != nullptr) {
         m_surfaceMap.erase(inst->surface->wlSurface());
       }
@@ -3212,6 +3231,7 @@ void Bar::rebuildInstanceContents(BarInstance& instance, const BarConfig& newCon
   if (restartHideDelay) {
     instance.autoHideDelayTimer.stop();
   }
+  const bool revealDelayChanged = instance.barConfig.autoHideRevealDelayMs != newConfig.autoHideRevealDelayMs;
 
   // Drop any pointer hover/capture state pointing into the widgets we're about
   // to destroy. Hover will be re-acquired on the next pointer motion.
@@ -3259,6 +3279,14 @@ void Bar::rebuildInstanceContents(BarInstance& instance, const BarConfig& newCon
   applyBackgroundPalette(instance);
   syncBarSurfaceChrome(instance);
 
+  const bool restartRevealDelay = revealDelayChanged && instance.autoHideRevealTimer.active();
+  if (restartRevealDelay) {
+    instance.autoHideRevealTimer.stop();
+  }
+  const bool revealAfterRebuild = restartRevealDelay
+      && instance.pointerInside
+      && barSupportsSlideBehavior(instance.barConfig)
+      && !startAutoHideRevealDelay(instance);
   if (instance.surface != nullptr) {
     // Re-run buildScene at the current surface size so radii / styling pick
     // up changes. The first-frame branch is skipped because sceneRoot is
@@ -3275,6 +3303,9 @@ void Bar::rebuildInstanceContents(BarInstance& instance, const BarConfig& newCon
       && instance.attachedPopupCount == 0
       && barPointerHideAllowed(instance)) {
     startHideFadeOut(instance);
+  }
+  if (revealAfterRebuild) {
+    revealAutoHideBar(instance);
   }
 }
 
@@ -3329,12 +3360,19 @@ void Bar::syncBarAutoHideInputRegion(BarInstance& instance) const {
     return;
   }
   if (barConfigUsesSlideSurface(instance.barConfig)) {
-    const bool fullSurface = instance.pointerInside
+    // A hidden bar can still have pointer focus on the edge strip.
+    const bool fullSurface = instance.autoHideSlide == BarInstance::AutoHideSlide::Revealing
         || instance.attachedPopupCount > 0
         || instance.hideOpacity > 0.5F
         || (instance.barConfig.smartAutoHide && instance.smartAutoHidePinnedVisible);
     instance.clickThroughInputRegion.reset();
-    instance.surface->setInputRegion(barAutoHideSurfaceInputRegion(instance.barConfig, surfW, surfH, fullSurface));
+    if (surfW <= 0 || surfH <= 0) {
+      instance.surface->setInputRegion({});
+    } else {
+      instance.surface->setInputRegion(
+          {fullSurface ? InputRect{0, 0, surfW, surfH} : barAutoHideEdgeRegion(instance.barConfig, surfW, surfH)}
+      );
+    }
     return;
   }
   const auto barRect = barContentInputRegion(instance.barConfig, m_config->config().shell.shadow, surfW, surfH);
@@ -3350,7 +3388,35 @@ void Bar::syncBarAutoHideInputRegion(BarInstance& instance) const {
   instance.surface->setInputRegion({barRect});
 }
 
+bool Bar::startAutoHideRevealDelay(BarInstance& instance) {
+  const auto revealDelay = std::chrono::milliseconds{instance.barConfig.autoHideRevealDelayMs};
+  if (revealDelay.count() <= 0
+      || instance.sceneRoot == nullptr
+      || instance.autoHideSlide == BarInstance::AutoHideSlide::Revealing
+      || barContentVisuallyShown(instance)
+      || !barPointerHideAllowed(instance)
+      || instance.autoHideDisablePending
+      || !pointerOnBarAutoHideEdge(instance)) {
+    return false;
+  }
+
+  instance.autoHideDelayTimer.stop();
+  // The instance owns the timer, so teardown also cancels callbacks already due.
+  instance.autoHideRevealTimer.start(revealDelay, [this, inst = &instance] {
+    if (m_hoveredInstance == inst
+        && inst->pointerInside
+        && barPointerHideAllowed(*inst)
+        && pointerOnBarAutoHideEdge(*inst)) {
+      revealAutoHideBar(*inst);
+    }
+  });
+  syncBarAutoHideInputRegion(instance);
+  instance.surface->requestRedraw();
+  return true;
+}
+
 void Bar::revealAutoHideBar(BarInstance& instance) {
+  instance.autoHideRevealTimer.stop();
   if (instance.autoHideDisablePending) {
     return;
   }
@@ -3362,26 +3428,28 @@ void Bar::revealAutoHideBar(BarInstance& instance) {
   instance.ipcLayoutReleased = false;
   ++instance.autoLayerTransitionGeneration;
   instance.animations.cancelForOwner(instance.slideRoot);
+  instance.autoHideSlide = BarInstance::AutoHideSlide::Idle;
   const float current = instance.hideOpacity;
   wl_output* output = instance.output;
   const std::string barName = instance.barConfig.name;
   const auto notifyAttachedPanel = [this, inst = &instance, output, barName] {
+    inst->autoHideSlide = BarInstance::AutoHideSlide::Idle;
     finishAutoLayerTransition(*inst);
     PanelManager::instance().onAttachedBarRevealSettled(output, barName);
   };
 
   constexpr float kSettledThreshold = 0.999F;
   if (current >= kSettledThreshold) {
-    const int surfW = static_cast<int>(instance.surface->width());
-    const int surfH = static_cast<int>(instance.surface->height());
-    instance.clickThroughInputRegion.reset();
-    instance.surface->setInputRegion(barAutoHideSurfaceInputRegion(instance.barConfig, surfW, surfH, true));
+    instance.hideOpacity = 1.0F;
+    syncBarSlideLayerTransform(instance);
+    syncBarAutoHideInputRegion(instance);
     syncBarSurfaceChrome(instance);
     instance.surface->requestRedraw();
     notifyAttachedPanel();
     return;
   }
 
+  instance.autoHideSlide = BarInstance::AutoHideSlide::Revealing;
   instance.animations.animate(
       current, 1.0F, Style::animNormal, Easing::EaseOutCubic,
       [inst = &instance, this](float v) {
@@ -3391,10 +3459,7 @@ void Bar::revealAutoHideBar(BarInstance& instance) {
       },
       notifyAttachedPanel, instance.slideRoot
   );
-  const int surfW = static_cast<int>(instance.surface->width());
-  const int surfH = static_cast<int>(instance.surface->height());
-  instance.clickThroughInputRegion.reset();
-  instance.surface->setInputRegion(barAutoHideSurfaceInputRegion(instance.barConfig, surfW, surfH, true));
+  syncBarAutoHideInputRegion(instance);
   syncBarSurfaceChrome(instance);
   instance.surface->requestRedraw();
 }
@@ -3453,6 +3518,7 @@ void Bar::applyBarCompositorBlur(BarInstance& instance) const {
 }
 
 void Bar::startHideFadeOut(BarInstance& instance, bool immediate) {
+  instance.autoHideRevealTimer.stop();
   if (instance.autoHideDisablePending || instance.smartAutoHidePinnedVisible) {
     return;
   }
@@ -3480,6 +3546,7 @@ void Bar::startHideFadeOut(BarInstance& instance, bool immediate) {
   ++instance.autoLayerTransitionGeneration;
   instance.animations.cancelForOwner(instance.slideRoot);
   const float current = instance.hideOpacity;
+  instance.autoHideSlide = BarInstance::AutoHideSlide::Hiding;
   instance.animations.animate(
       current, 0.0F, Style::animNormal, Easing::EaseInQuad,
       [this, inst = &instance](float v) {
@@ -3488,6 +3555,7 @@ void Bar::startHideFadeOut(BarInstance& instance, bool immediate) {
         syncBarSurfaceChrome(*inst);
       },
       [inst = &instance, this] {
+        inst->autoHideSlide = BarInstance::AutoHideSlide::Idle;
         if (inst->surface == nullptr) {
           return;
         }
@@ -3851,6 +3919,7 @@ bool Bar::onPointerEvent(const PointerEvent& event) {
       targetInstance->pointerInside = true;
       break;
     case PointerEvent::Type::Leave:
+      targetInstance->autoHideRevealTimer.stop();
       targetInstance->pointerInside = false;
       if (m_hoveredInstance == targetInstance) {
         m_hoveredInstance = nullptr;
@@ -3874,6 +3943,17 @@ bool Bar::onPointerEvent(const PointerEvent& event) {
     return false;
   }
 
+  if (targetInstance != nullptr
+      && !event.touch
+      && (event.type == PointerEvent::Type::Axis || (event.type == PointerEvent::Type::Button && event.pressed))
+      && targetInstance->barConfig.autoHideRevealDelayMs > 0
+      && targetInstance->autoHideSlide != BarInstance::AutoHideSlide::Revealing
+      && !targetInstance->autoHideDisablePending
+      && barPointerHideAllowed(*targetInstance)
+      && !barContentVisuallyShown(*targetInstance)) {
+    return false;
+  }
+
   switch (event.type) {
   case PointerEvent::Type::Enter: {
     auto it = m_surfaceMap.find(event.surface);
@@ -3885,30 +3965,40 @@ bool Bar::onPointerEvent(const PointerEvent& event) {
     entered->lastPointerSx = static_cast<float>(event.sx);
     entered->lastPointerSy = static_cast<float>(event.sy);
     entered->pointerInside = true;
+    const bool revealDelayed = !event.touch && startAutoHideRevealDelay(*entered);
     entered->inputDispatcher.pointerEnter(static_cast<float>(event.sx), static_cast<float>(event.sy), event.serial);
     // pointerEnter can re-enter the Wayland event loop (tooltip popup work),
     // which may clear or change m_hoveredInstance before we dereference it.
     if (m_hoveredInstance != entered) {
       break;
     }
-    if (barSupportsSlideBehavior(m_hoveredInstance->barConfig) && m_hoveredInstance->sceneRoot != nullptr) {
-      revealAutoHideBar(*m_hoveredInstance);
+    if (!revealDelayed && barSupportsSlideBehavior(entered->barConfig) && entered->sceneRoot != nullptr) {
+      revealAutoHideBar(*entered);
     }
     break;
   }
   case PointerEvent::Type::Leave: {
-    if (m_hoveredInstance != nullptr) {
-      m_hoveredInstance->pointerInside = false;
-      m_hoveredInstance->inputDispatcher.pointerLeave();
-      updateAccordionExpansion(*m_hoveredInstance, nullptr);
-      updateWidgetPeek(*m_hoveredInstance, nullptr);
-      const bool suppressAutoHide =
-          (m_autoHideSuppressionCallback != nullptr) ? m_autoHideSuppressionCallback(*m_hoveredInstance) : false;
-      if (barPointerHideAllowed(*m_hoveredInstance) && !suppressAutoHide) {
-        startHideFadeOut(*m_hoveredInstance);
-      }
-      m_hoveredInstance = nullptr;
+    BarInstance* const leaving = m_hoveredInstance;
+    if (leaving == nullptr) {
+      break;
     }
+    const bool revealDelayed = leaving->autoHideRevealTimer.active();
+    leaving->autoHideRevealTimer.stop();
+    leaving->pointerInside = false;
+    leaving->inputDispatcher.pointerLeave();
+    if (m_hoveredInstance != leaving || leaving->pointerInside) {
+      break;
+    }
+    updateAccordionExpansion(*leaving, nullptr);
+    updateWidgetPeek(*leaving, nullptr);
+    const bool suppressAutoHide =
+        (m_autoHideSuppressionCallback != nullptr) ? m_autoHideSuppressionCallback(*leaving) : false;
+    const bool alreadyHiding =
+        revealDelayed && (leaving->hideOpacity <= 0.0F || leaving->autoHideSlide == BarInstance::AutoHideSlide::Hiding);
+    if (!alreadyHiding && barPointerHideAllowed(*leaving) && !suppressAutoHide) {
+      startHideFadeOut(*leaving);
+    }
+    m_hoveredInstance = nullptr;
     break;
   }
   case PointerEvent::Type::Motion: {
@@ -3916,8 +4006,21 @@ bool Bar::onPointerEvent(const PointerEvent& event) {
       break;
     }
     BarInstance* const hovered = m_hoveredInstance;
+    const bool checkEdge = !event.touch
+        && !m_overlayDisplaySuppressed
+        && hovered->barConfig.autoHideRevealDelayMs > 0
+        && barPointerHideAllowed(*hovered);
+    const bool wasOnEdge = checkEdge && pointerOnBarAutoHideEdge(*hovered);
     hovered->lastPointerSx = static_cast<float>(event.sx);
     hovered->lastPointerSy = static_cast<float>(event.sy);
+    // An implicit button grab can keep sending motion without a matching Leave or Enter.
+    if (checkEdge) {
+      if (!pointerOnBarAutoHideEdge(*hovered)) {
+        hovered->autoHideRevealTimer.stop();
+      } else if (!wasOnEdge) {
+        startAutoHideRevealDelay(*hovered);
+      }
+    }
     hovered->inputDispatcher.pointerMotion(static_cast<float>(event.sx), static_cast<float>(event.sy), 0);
     // pointerMotion can re-enter the Wayland event loop (tooltip popup work),
     // which may clear or change m_hoveredInstance before we dereference it.
@@ -4289,7 +4392,9 @@ std::string Bar::setBarAutoHideIpc(std::string_view args) {
     instance.autoHideDisablePending = false;
     ++instance.autoLayerTransitionGeneration;
     instance.autoHideDelayTimer.stop();
+    instance.autoHideRevealTimer.stop();
     instance.animations.cancelForOwner(instance.slideRoot);
+    instance.autoHideSlide = BarInstance::AutoHideSlide::Idle;
 
     instance.barConfig.autoHide = enabled;
     instance.barConfig.smartAutoHide = smart;

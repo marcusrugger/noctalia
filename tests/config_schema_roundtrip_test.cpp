@@ -11,6 +11,7 @@
 //   - clamp goldens: pin parse-time range behavior.
 
 #include "config/config_export.h"
+#include "config/config_service.h"
 #include "config/config_types.h"
 #include "config/schema/config_schema.h"
 #include "config/schema/config_sections.h"
@@ -20,6 +21,7 @@
 #include "core/input/key_chord.h"
 #include "scripting/plugin_id.h"
 #include "tests/test_check.h"
+#include "wayland/wayland_connection.h"
 
 #include <algorithm>
 #include <optional>
@@ -177,6 +179,7 @@ location = "https://example.invalid/bad"
     bar.enabled = false;
     bar.autoHide = true;
     bar.autoHideDelayMs = 300000;
+    bar.autoHideRevealDelayMs = 300;
     bar.smartAutoHide = false;
     bar.autoHideReserveSpace = false;
     bar.showOnWorkspaceSwitch = true;
@@ -255,6 +258,7 @@ location = "https://example.invalid/bad"
     ovr.enabled = true;
     ovr.autoHide = false;
     ovr.autoHideDelayMs = 5000;
+    ovr.autoHideRevealDelayMs = 0;
     ovr.smartAutoHide = false;
     ovr.autoHideReserveSpace = false;
     ovr.showOnWorkspaceSwitch = true;
@@ -1082,6 +1086,7 @@ int main() {
 auto_hide = true
 auto_hide_delay_ms = 300000
 auto_hide_reserve_space = false
+auto_hide_reveal_delay_ms = 300
 background_opacity = 0.75
 border = "#123456"
 border_width = 2.0
@@ -1148,6 +1153,7 @@ widget_spacing = 8
     auto_hide = false
     auto_hide_delay_ms = 5000
     auto_hide_reserve_space = false
+    auto_hide_reveal_delay_ms = 0
     background_opacity = 0.625
     border = "#A1A2A3"
     border_width = 3.0
@@ -1283,6 +1289,13 @@ widget_spacing = 8
       }
     }
     TEST_CHECK(rt == probe.bars[0]);
+
+    WaylandOutput matchingOutput;
+    matchingOutput.connectorName = "DP-1";
+    TEST_CHECK(ConfigService::resolveForOutput(rt, matchingOutput).autoHideRevealDelayMs == 0);
+    WaylandOutput otherOutput;
+    otherOutput.connectorName = "DP-2";
+    TEST_CHECK(ConfigService::resolveForOutput(rt, otherOutput).autoHideRevealDelayMs == 300);
   }
 
   // Every schema-backed section must round-trip, AND the probe must actually populate
